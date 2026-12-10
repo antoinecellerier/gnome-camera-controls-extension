@@ -28,20 +28,9 @@ function checkProgram({name, label, explanation, fixCommand, blocking = true}) {
     return {id: `bin-${name}`, label, explanation, fixCommand, blocking};
 }
 
-function checkGjs() {
-    if (GLib.find_program_in_path('gjs')) return null;
-    return {
-        id: 'bin-gjs',
-        label: 'gjs not on PATH',
-        explanation: 'Required to run the camera monitor helper as a subprocess.',
-        fixCommand: 'install gjs',
-        blocking: true,
-    };
-}
-
 export async function probe() {
     const failures = [];
-    const push = (f) => { if (f) failures.push(f); };
+    const push = f => { if (f) failures.push(f); };
 
     push(await checkWpTypelib());
     push(checkProgram({
@@ -57,7 +46,12 @@ export async function probe() {
         fixCommand: 'install udev',
         blocking: false,
     }));
-    push(checkGjs());
+    push(checkProgram({
+        name: 'gjs',
+        label: 'gjs not on PATH',
+        explanation: 'Required to run the camera monitor helper as a subprocess.',
+        fixCommand: 'install gjs',
+    }));
 
     return {
         ok: failures.every(f => !f.blocking),

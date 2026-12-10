@@ -9,25 +9,114 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 
-import {setControl, readControlValue} from './v4l2.js';
+import {setControl, readControlValue, intTolerance} from './v4l2.js';
 
 const DEBOUNCE_MS = 100;
 const VERIFY_DELAY_MS = 300;
 
+// State shared by the three kinds of control item. Writes the control, then
+// reads it back after a short delay: a value the device did not keep (the
+// sensor subdev refuses most writes while streaming) is flagged as pending,
+// and the extension applies it once the camera goes idle.
+class ControlState {
+    constructor(control, devPath, autoManaged, {min, max, tolerance = 0}) {
+        this.control = control;
+        this.autoManaged = autoManaged;
+        this.pending = false;
+        this.onPendingChanged = null;
+        this._devPath = devPath;
+        this._range = {min, max};
+        this._tolerance = tolerance;
+        this._serial = 0;
+        this._verifyTimeout = 0;
+    }
+
+    label(base = this.control.name) {
+        if (this.autoManaged) return `${base} 🔒`;
+        if (this.pending) return `${base} ⌛`;
+        return base;
+    }
+
+    intended(value) {
+        return {
+            name: this.control.name,
+            value,
+            ...this._range,
+            pending: this.pending,
+            autoManaged: this.autoManaged,
+        };
+    }
+
+    needsReset(value) {
+        const def = this.control.default;
+        return !this.autoManaged && Number.isFinite(def) && value !== def;
+    }
+
+    // Invalidates any write or read-back still in flight.
+    supersede() {
+        this._serial++;
+        this._setPending(false);
+    }
+
+    async write(value) {
+        if (this.autoManaged) return;
+        this.supersede();
+        const serial = this._serial;
+        try {
+            await setControl(this._devPath, this.control.name, value, this._range);
+        } catch (e) {
+            logError(e, `setControl ${this._devPath} ${this.control.name}`);
+            return;
+        }
+        if (serial !== this._serial) return;
+        if (this._verifyTimeout) GLib.source_remove(this._verifyTimeout);
+        this._verifyTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, VERIFY_DELAY_MS, () => {
+            this._verifyTimeout = 0;
+            this._verify(value, serial);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    async _verify(expected, serial) {
+        let actual;
+        try {
+            actual = await readControlValue(this._devPath, this.control.name);
+        } catch (e) {
+            logError(e, `readControlValue ${this.control.name}`);
+            return;
+        }
+        if (serial !== this._serial) return;
+        this._setPending(Math.abs(actual - expected) > this._tolerance);
+    }
+
+    _setPending(pending) {
+        if (this.pending === pending) return;
+        this.pending = pending;
+        this.onPendingChanged?.();
+    }
+
+    destroy() {
+        this._serial++;
+        this.onPendingChanged = null;
+        if (this._verifyTimeout) {
+            GLib.source_remove(this._verifyTimeout);
+            this._verifyTimeout = 0;
+        }
+    }
+}
+
 const CameraControlSliderItem = GObject.registerClass(
     class CameraControlSliderItem extends PopupMenu.PopupBaseMenuItem {
-        _init(control, devPath, autoManaged = false, onChanged = null) {
+        _init(control, devPath, autoManaged, onChanged) {
             super._init({activate: false, can_focus: false, reactive: true});
-            this._control = control;
-            this._devPath = devPath;
-            this._autoManaged = autoManaged;
             this._onChanged = onChanged;
-            this._pendingTimeout = 0;
-            this._verifyTimeout = 0;
-            this._writeSerial = 0;
-
-            const range = control.max - control.min;
-            const startFrac = range > 0 ? (control.current - control.min) / range : 0;
+            this._debounceTimeout = 0;
+            this._state = new ControlState(control, devPath, autoManaged, {
+                min: control.min,
+                max: control.max,
+                tolerance: intTolerance(control.min, control.max),
+            });
+            this._state.onPendingChanged = () => this._renderLabel();
 
             this._nameLabel = new St.Label({
                 y_align: Clutter.ActorAlign.CENTER,
@@ -35,7 +124,7 @@ const CameraControlSliderItem = GObject.registerClass(
                 style_class: 'ccx-name',
             });
 
-            this._slider = new Slider(Math.max(0, Math.min(1, startFrac)));
+            this._slider = new Slider(this._fractionFor(control.current));
             this._slider.x_expand = true;
             this._slider.y_align = Clutter.ActorAlign.CENTER;
             this._slider.add_style_class_name('ccx-slider');
@@ -55,231 +144,116 @@ const CameraControlSliderItem = GObject.registerClass(
             row.add_child(this._nameLabel);
             row.add_child(this._slider);
             row.add_child(this._valueLabel);
-
             this.add_child(row);
 
             this._renderLabel();
-            if (this._autoManaged) this._applyLockedStyling();
-        }
-
-        _renderLabel() {
-            const name = this._control.name;
-            if (this._autoManaged) {
-                this._nameLabel.text = `${name} 🔒`;
-            } else if (this._pending) {
-                this._nameLabel.text = `${name} ⌛`;
-            } else {
-                this._nameLabel.text = name;
+            if (autoManaged) {
+                this._nameLabel.add_style_class_name('ccx-locked-text');
+                this._valueLabel.add_style_class_name('ccx-locked-text');
+                this._slider.add_style_class_name('ccx-locked-slider');
             }
         }
 
-        _applyLockedStyling() {
-            this._nameLabel.add_style_class_name('ccx-locked-text');
-            this._valueLabel.add_style_class_name('ccx-locked-text');
-            this._slider.add_style_class_name('ccx-locked-slider');
+        _renderLabel() {
+            this._nameLabel.text = this._state.label();
+        }
+
+        _fractionFor(value) {
+            const {min, max} = this._state.control;
+            if (max <= min) return 0;
+            return Math.max(0, Math.min(1, (value - min) / (max - min)));
         }
 
         _currentValue() {
-            const {min, max} = this._control;
+            const {min, max} = this._state.control;
             return Math.max(min, Math.min(max, Math.round(min + this._slider.value * (max - min))));
         }
 
         _onSliderChanged() {
             this._valueLabel.text = String(this._currentValue());
-            this._onChanged?.();
-            if (this._autoManaged) return;
+            this._onChanged();
+            if (this._state.autoManaged) return;
 
-            this._setPending(false);
-            if (this._pendingTimeout) GLib.source_remove(this._pendingTimeout);
-            this._pendingTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
-                this._pendingTimeout = 0;
-                this._flushAsync().catch(e => logError?.(e));
+            this._state.supersede();
+            if (this._debounceTimeout) GLib.source_remove(this._debounceTimeout);
+            this._debounceTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
+                this._debounceTimeout = 0;
+                this._state.write(this._currentValue());
                 return GLib.SOURCE_REMOVE;
             });
-        }
-
-        async _flushAsync() {
-            const serial = ++this._writeSerial;
-            const target = this._currentValue();
-            try {
-                await setControl(this._devPath, this._control.name, target, this._control);
-            } catch (e) {
-                logError?.(e, `setControl ${this._devPath} ${this._control.name}`);
-                return;
-            }
-            if (this._verifyTimeout) GLib.source_remove(this._verifyTimeout);
-            this._verifyTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, VERIFY_DELAY_MS, () => {
-                this._verifyTimeout = 0;
-                this._verifyAsync(target, serial).catch(e => logError?.(e));
-                return GLib.SOURCE_REMOVE;
-            });
-        }
-
-        async _verifyAsync(expected, serial) {
-            if (serial !== this._writeSerial || this._pendingTimeout) return;
-            let actual;
-            try {
-                actual = await readControlValue(this._devPath, this._control.name);
-            } catch (e) {
-                logError?.(e, `readControlValue ${this._control.name}`);
-                return;
-            }
-            if (serial !== this._writeSerial || this._pendingTimeout) return;
-            const range = this._control.max - this._control.min;
-            const tolerance = Math.max(1, Math.round(range * 0.01));
-            this._setPending(Math.abs(actual - expected) > tolerance);
-        }
-
-        _setPending(pending) {
-            if (this._pending === pending) return;
-            this._pending = pending;
-            this._renderLabel();
         }
 
         getIntendedValue() {
-            return {
-                name: this._control.name,
-                value: this._currentValue(),
-                min: this._control.min,
-                max: this._control.max,
-                pending: this._pending === true,
-                autoManaged: this._autoManaged === true,
-            };
+            return this._state.intended(this._currentValue());
         }
 
-        isAtDefault() {
-            const def = this._control.default;
-            if (!Number.isFinite(def)) return true;
-            return this._currentValue() === def;
+        needsReset() {
+            return this._state.needsReset(this._currentValue());
         }
 
         resetToDefault() {
-            if (this._autoManaged) return;
-            const def = this._control.default;
-            if (!Number.isFinite(def)) return;
-            const range = this._control.max - this._control.min;
-            const frac = range > 0 ? (def - this._control.min) / range : 0;
-            this._slider.value = Math.max(0, Math.min(1, frac));
+            if (this.needsReset())
+                this._slider.value = this._fractionFor(this._state.control.default);
         }
 
         destroy() {
-            if (this._pendingTimeout) {
-                GLib.source_remove(this._pendingTimeout);
-                this._pendingTimeout = 0;
+            if (this._debounceTimeout) {
+                GLib.source_remove(this._debounceTimeout);
+                this._debounceTimeout = 0;
             }
-            if (this._verifyTimeout) {
-                GLib.source_remove(this._verifyTimeout);
-                this._verifyTimeout = 0;
-            }
+            this._state.destroy();
             super.destroy();
         }
     }
 );
 
-function renderStateLabel(baseLabel, {autoManaged, pending}) {
-    if (autoManaged) return `${baseLabel} 🔒`;
-    if (pending) return `${baseLabel} ⌛`;
-    return baseLabel;
-}
-
-async function verifyWrite(devPath, name, expected, onResult) {
-    try {
-        const actual = await readControlValue(devPath, name);
-        onResult(actual);
-    } catch (e) {
-        logError?.(e, `readControlValue ${name}`);
-    }
-}
-
 const CameraControlBoolItem = GObject.registerClass(
     class CameraControlBoolItem extends PopupMenu.PopupSwitchMenuItem {
-        _init(control, devPath, autoManaged = false, onChanged = null) {
+        _init(control, devPath, autoManaged, onChanged) {
             super._init(control.name, control.current === 1);
-            this._control = control;
-            this._devPath = devPath;
-            this._autoManaged = autoManaged;
             this._onChanged = onChanged;
-            this._userValue = control.current === 1 ? 1 : 0;
-            this._pending = false;
-            this._writeSerial = 0;
-            this._verifyTimeout = 0;
+            this._value = control.current === 1 ? 1 : 0;
+            this._state = new ControlState(control, devPath, autoManaged, {min: 0, max: 1});
+            this._state.onPendingChanged = () => this._renderLabel();
             if (autoManaged)
                 this.label.add_style_class_name('ccx-locked-text');
             this._renderLabel();
-            this.connect('toggled', (_i, state) => this._onUserToggled(state));
+            this.connect('toggled', (_item, state) => this._onUserToggled(state));
         }
 
         _renderLabel() {
-            this.label.text = renderStateLabel(this._control.name, {
-                autoManaged: this._autoManaged,
-                pending: this._pending,
-            });
+            this.label.text = this._state.label();
         }
 
         // Not named _onToggled: PopupSwitchMenuItem has a private method of
         // that name, which emits 'toggled'.
-        async _onUserToggled(state) {
-            this._userValue = state ? 1 : 0;
-            this._onChanged?.();
-            if (this._autoManaged) return;
-            this._setPending(false);
-            const serial = ++this._writeSerial;
-            try {
-                await setControl(this._devPath, this._control.name, this._userValue,
-                    {min: 0, max: 1});
-            } catch (e) {
-                logError?.(e, `setControl ${this._control.name}`);
-                return;
-            }
-            if (this._verifyTimeout) GLib.source_remove(this._verifyTimeout);
-            this._verifyTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, VERIFY_DELAY_MS, () => {
-                this._verifyTimeout = 0;
-                verifyWrite(this._devPath, this._control.name, this._userValue, (actual) => {
-                    if (serial !== this._writeSerial) return;
-                    this._setPending(actual !== this._userValue);
-                });
-                return GLib.SOURCE_REMOVE;
-            });
-        }
-
-        _setPending(pending) {
-            if (this._pending === pending) return;
-            this._pending = pending;
-            this._renderLabel();
+        _onUserToggled(state) {
+            const value = state ? 1 : 0;
+            if (value === this._value) return;
+            this._value = value;
+            this._onChanged();
+            this._state.write(this._value);
         }
 
         getIntendedValue() {
-            return {
-                name: this._control.name,
-                value: this._userValue,
-                min: 0,
-                max: 1,
-                pending: this._pending === true,
-                autoManaged: this._autoManaged === true,
-            };
+            return this._state.intended(this._value);
         }
 
-        isAtDefault() {
-            const def = this._control.default;
-            if (!Number.isFinite(def)) return true;
-            return this._userValue === def;
+        needsReset() {
+            return this._state.needsReset(this._value);
         }
 
         resetToDefault() {
-            if (this._autoManaged) return;
-            const def = this._control.default;
-            if (!Number.isFinite(def)) return;
-            const state = def === 1;
-            if (this._userValue === (state ? 1 : 0)) return;
+            if (!this.needsReset()) return;
+            const state = this._state.control.default === 1;
+            // Whether setToggleState() emits 'toggled' depends on the shell
+            // version; the handler ignores a value it has already seen.
             this.setToggleState(state);
             this._onUserToggled(state);
         }
 
         destroy() {
-            if (this._verifyTimeout) {
-                GLib.source_remove(this._verifyTimeout);
-                this._verifyTimeout = 0;
-            }
+            this._state.destroy();
             super.destroy();
         }
     }
@@ -287,119 +261,69 @@ const CameraControlBoolItem = GObject.registerClass(
 
 const CameraControlMenuItem = GObject.registerClass(
     class CameraControlMenuItem extends PopupMenu.PopupSubMenuMenuItem {
-        _init(control, devPath, autoManaged = false, onChanged = null) {
+        _init(control, devPath, autoManaged, onChanged) {
             super._init('', false);
-            this._control = control;
-            this._devPath = devPath;
-            this._autoManaged = autoManaged;
             this._onChanged = onChanged;
-            this._userValue = control.current;
-            this._pending = false;
-            this._writeSerial = 0;
-            this._verifyTimeout = 0;
+            this._value = control.current;
             this._itemWidgets = new Map();
 
-            this._valueRange = {
-                min: Math.min(...control.items.map(i => i.value)),
-                max: Math.max(...control.items.map(i => i.value)),
-            };
+            const values = control.items.map(i => i.value);
+            this._state = new ControlState(control, devPath, autoManaged, {
+                min: Math.min(...values),
+                max: Math.max(...values),
+            });
+            this._state.onPendingChanged = () => this._renderLabel();
 
             if (autoManaged)
                 this.label.add_style_class_name('ccx-locked-text');
 
             for (const item of control.items) {
-                const mi = new PopupMenu.PopupMenuItem('');
-                mi.connect('activate', () => this._onSelect(item.value));
-                this.menu.addMenuItem(mi);
-                this._itemWidgets.set(item.value, mi);
+                const widget = new PopupMenu.PopupMenuItem('');
+                widget.connect('activate', () => this._onSelect(item.value));
+                this.menu.addMenuItem(widget);
+                this._itemWidgets.set(item, widget);
             }
 
             this._updateSelectionMarks();
             this._renderLabel();
-        }
-
-        _currentItemLabel() {
-            return this._control.items.find(i => i.value === this._userValue)?.label
-                ?? String(this._userValue);
         }
 
         _renderLabel() {
-            const base = `${this._control.name}: ${this._currentItemLabel()}`;
-            this.label.text = renderStateLabel(base, {
-                autoManaged: this._autoManaged,
-                pending: this._pending,
-            });
+            const {name, items} = this._state.control;
+            const current = items.find(i => i.value === this._value)?.label ?? String(this._value);
+            this.label.text = this._state.label(`${name}: ${current}`);
         }
 
         _updateSelectionMarks() {
-            for (const [value, widget] of this._itemWidgets) {
-                const item = this._control.items.find(i => i.value === value);
-                const marker = value === this._userValue ? '● ' : '  ';
-                widget.label.text = marker + (item?.label ?? String(value));
+            for (const [item, widget] of this._itemWidgets) {
+                const marker = item.value === this._value ? '● ' : '  ';
+                widget.label.text = marker + item.label;
             }
         }
 
-        async _onSelect(value) {
-            this._userValue = value;
+        _onSelect(value) {
+            this._value = value;
             this._updateSelectionMarks();
             this._renderLabel();
-            this._onChanged?.();
-            if (this._autoManaged) return;
-            this._setPending(false);
-            const serial = ++this._writeSerial;
-            try {
-                await setControl(this._devPath, this._control.name, value, this._valueRange);
-            } catch (e) {
-                logError?.(e, `setControl ${this._control.name}`);
-                return;
-            }
-            if (this._verifyTimeout) GLib.source_remove(this._verifyTimeout);
-            this._verifyTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, VERIFY_DELAY_MS, () => {
-                this._verifyTimeout = 0;
-                verifyWrite(this._devPath, this._control.name, value, (actual) => {
-                    if (serial !== this._writeSerial) return;
-                    this._setPending(actual !== value);
-                });
-                return GLib.SOURCE_REMOVE;
-            });
-        }
-
-        _setPending(pending) {
-            if (this._pending === pending) return;
-            this._pending = pending;
-            this._renderLabel();
+            this._onChanged();
+            this._state.write(value);
         }
 
         getIntendedValue() {
-            return {
-                name: this._control.name,
-                value: this._userValue,
-                min: this._valueRange.min,
-                max: this._valueRange.max,
-                pending: this._pending === true,
-                autoManaged: this._autoManaged === true,
-            };
+            return this._state.intended(this._value);
         }
 
-        isAtDefault() {
-            const def = this._control.default;
-            if (!Number.isFinite(def)) return true;
-            return this._userValue === def;
+        needsReset() {
+            return this._state.needsReset(this._value);
         }
 
         resetToDefault() {
-            if (this._autoManaged) return;
-            const def = this._control.default;
-            if (!Number.isFinite(def)) return;
-            if (this._userValue === def) return;
-            this._onSelect(def);
+            if (this.needsReset())
+                this._onSelect(this._state.control.default);
         }
 
         destroy() {
-            if (this._verifyTimeout) {
-                GLib.source_remove(this._verifyTimeout);
-                this._verifyTimeout = 0;
-            }
+            this._state.destroy();
             super.destroy();
         }
     }
@@ -427,10 +351,22 @@ export const CameraControlsIndicator = GObject.registerClass(
             });
             this.add_child(this._icon);
             this.visible = false;
+            this._controlItems = [];
+            this._devPath = null;
+            this._resetItem = null;
+            this._resetSeparator = null;
+        }
+
+        _clearMenu() {
+            this.menu.removeAll();
+            this._controlItems = [];
+            this._devPath = null;
+            this._resetItem = null;
+            this._resetSeparator = null;
         }
 
         showError(failures, onRetry) {
-            this.menu.removeAll();
+            this._clearMenu();
             this._icon.icon_name = 'dialog-warning-symbolic';
 
             const header = new PopupMenu.PopupMenuItem('Camera Controls — setup required', {reactive: false});
@@ -441,7 +377,7 @@ export const CameraControlsIndicator = GObject.registerClass(
             for (const f of failures) {
                 const label = new PopupMenu.PopupMenuItem(
                     f.blocking ? f.label : `${f.label} (optional)`,
-                    {reactive: false},
+                    {reactive: false}
                 );
                 this.menu.addMenuItem(label);
 
@@ -468,12 +404,11 @@ export const CameraControlsIndicator = GObject.registerClass(
         }
 
         showControl({description, devPath, controls, autoManaged}) {
-            this.menu.removeAll();
+            this._clearMenu();
             this._icon.icon_name = 'camera-photo-symbolic';
-            this._sliderItems = [];
             this._devPath = devPath;
 
-            const header = new PopupMenu.PopupMenuItem(description ?? 'Camera', {reactive: false});
+            const header = new PopupMenu.PopupMenuItem(description, {reactive: false});
             header.label.add_style_class_name('ccx-title');
             this.menu.addMenuItem(header);
 
@@ -484,13 +419,12 @@ export const CameraControlsIndicator = GObject.registerClass(
 
             this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-            const locked = autoManaged ?? new Set();
             const onChanged = () => this._updateResetVisibility();
             let sawQueued = false, sawLocked = false;
             for (const control of controls) {
-                const isLocked = locked.has?.(control.name) ?? false;
+                const isLocked = autoManaged.has(control.name);
                 const item = makeControlItem(control, devPath, isLocked, onChanged);
-                this._sliderItems.push(item);
+                this._controlItems.push(item);
                 this.menu.addMenuItem(item);
                 if (isLocked) sawLocked = true;
                 else sawQueued = true;
@@ -518,34 +452,27 @@ export const CameraControlsIndicator = GObject.registerClass(
 
         getIntendedValues() {
             return {
-                devPath: this._devPath ?? null,
-                controls: (this._sliderItems ?? []).map(it => it.getIntendedValue()),
+                devPath: this._devPath,
+                controls: this._controlItems.map(it => it.getIntendedValue()),
             };
         }
 
         _updateResetVisibility() {
             if (!this._resetItem) return;
-            const anyChanged = (this._sliderItems ?? []).some(it => {
-                const {autoManaged} = it.getIntendedValue();
-                return !autoManaged && !it.isAtDefault();
-            });
+            const anyChanged = this._controlItems.some(it => it.needsReset());
             this._resetItem.visible = anyChanged;
             this._resetSeparator.visible = anyChanged;
         }
 
         _resetAll() {
-            for (const item of this._sliderItems ?? [])
+            for (const item of this._controlItems)
                 item.resetToDefault();
             this._updateResetVisibility();
         }
 
         hideAll() {
             this.visible = false;
-            this.menu.removeAll();
-            this._sliderItems = [];
-            this._devPath = null;
-            this._resetItem = null;
-            this._resetSeparator = null;
+            this._clearMenu();
         }
     }
 );

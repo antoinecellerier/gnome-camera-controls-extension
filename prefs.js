@@ -23,7 +23,7 @@ export default class CameraControlsPrefs extends ExtensionPreferences {
 
         const detectedGroup = new Adw.PreferencesGroup({
             title: 'Detected controls',
-            description: 'Writable integer controls found on this machine\'s cameras. Toggle a name to include or exclude it from the panel sliders.',
+            description: 'Writable controls found on this machine\'s cameras. Toggle a name to show or hide it in the panel menu.',
         });
         page.add(detectedGroup);
 
@@ -37,7 +37,7 @@ export default class CameraControlsPrefs extends ExtensionPreferences {
         try {
             detected = await enumerateAllWritableControls();
         } catch (e) {
-            logError?.(e, 'enumerateAllWritableControls');
+            logError(e, 'enumerateAllWritableControls');
         }
 
         // Make sure the user always sees at least the defaults and whatever
@@ -47,12 +47,8 @@ export default class CameraControlsPrefs extends ExtensionPreferences {
         const listed = new Set([...detected, ...DEFAULT_CONTROL_ALLOWLIST, ...existing]);
 
         const rows = new Map();
-        for (const name of [...listed].sort()) {
-            const row = new Adw.SwitchRow({
-                title: name,
-                subtitle: detected.includes(name) ? 'detected on an active device' : 'not currently present',
-                active: existing.has(name),
-            });
+        const addSwitchRow = (name, subtitle, active) => {
+            const row = new Adw.SwitchRow({title: name, subtitle, active});
             row.connect('notify::active', () => {
                 const current = new Set(settings.get_strv('allowed-controls'));
                 if (row.active) current.add(name);
@@ -61,6 +57,11 @@ export default class CameraControlsPrefs extends ExtensionPreferences {
             });
             detectedGroup.add(row);
             rows.set(name, row);
+        };
+        for (const name of [...listed].sort()) {
+            addSwitchRow(name,
+                detected.includes(name) ? 'detected on an active device' : 'not currently present',
+                existing.has(name));
         }
 
         const addRow = new Adw.ActionRow({
@@ -82,29 +83,15 @@ export default class CameraControlsPrefs extends ExtensionPreferences {
                 return;
             }
             entry.remove_css_class('error');
+            entry.set_text('');
             const current = new Set(settings.get_strv('allowed-controls'));
             current.add(text);
             settings.set_strv('allowed-controls', [...current].sort());
-            entry.set_text('');
-            // Best-effort UI refresh: add a row inline so users see the effect
-            // without reopening the dialog.
-            if (!rows.has(text)) {
-                const newRow = new Adw.SwitchRow({
-                    title: text,
-                    subtitle: 'not currently present',
-                    active: true,
-                });
-                newRow.connect('notify::active', () => {
-                    const cur = new Set(settings.get_strv('allowed-controls'));
-                    if (newRow.active) cur.add(text);
-                    else cur.delete(text);
-                    settings.set_strv('allowed-controls', [...cur].sort());
-                });
-                detectedGroup.add(newRow);
-                rows.set(text, newRow);
-            } else {
+            // Show the new name right away, without reopening the dialog.
+            if (rows.has(text))
                 rows.get(text).active = true;
-            }
+            else
+                addSwitchRow(text, 'not currently present', true);
         };
         entry.connect('activate', apply);
         addButton.connect('clicked', apply);

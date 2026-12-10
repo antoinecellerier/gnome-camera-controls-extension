@@ -23,14 +23,14 @@ journalctl --user -f /usr/bin/gnome-shell    # tail logs while testing
 5. **Multi-camera** (if available): plug in a second camera, open it from a different app, verify the sliders switch to *that* camera's controls.
 6. **Close the camera client.** Indicator disappears immediately.
 7. **Disable the extension.** Indicator gone. `pgrep -af v4l2-ctl` shows nothing. `wpctl status` no longer lists the extension's client.
-8. **Looking Glass.** Enable briefly, then `Alt-F2 → lg`, inspect extension: `_core` / `_om` null after disable.
+8. **Helper cleanup.** After disabling, `pgrep -af camera-monitor-helper` shows nothing.
 
 ## Prereq-failure matrix
 
 See [prereqs.md](prereqs.md) for how to simulate each. For each failure, verify:
 - Extension enables without throwing.
 - Indicator appears with warning icon.
-- Menu has a line for *each* failing prereq with a copyable `apt install …` / `systemctl …` command.
+- Menu has a line for *each* failing prereq with the package to install.
 - Clicking **Retry** after the fix transitions the indicator to hidden state.
 
 ## Hardware-specific notes

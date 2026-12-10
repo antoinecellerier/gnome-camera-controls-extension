@@ -38,6 +38,12 @@ export const CONTROL_NAME_RE = /^[a-z][a-z0-9_]*$/;
 const MAX_DEVICE_INDEX = 64;
 const V4L2_CTL = 'v4l2-ctl';
 
+// How far a read-back may differ from the written value before an integer
+// control counts as not applied: drivers round to their step size.
+export function intTolerance(min, max) {
+    return Math.max(1, Math.round((max - min) * 0.01));
+}
+
 function assertControlName(name) {
     if (typeof name !== 'string' || !CONTROL_NAME_RE.test(name))
         throw new Error(`Invalid control name: ${JSON.stringify(name)}`);

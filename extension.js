@@ -6,34 +6,30 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {probe} from './prereqs.js';
 import {CameraControlsIndicator} from './indicator.js';
 import {CameraMonitor} from './cameraMonitor.js';
-import {enumerateCandidates, listControls, setControl} from './v4l2.js';
+import {enumerateCandidates, intTolerance, listControls, setControl} from './v4l2.js';
 import {resolveCandidate, sysfsAncestor} from './sysfs.js';
 
 export default class CameraControlsExtension extends Extension {
     enable() {
-        try {
-            this._enabled = true;
-            this._settings = this.getSettings();
-            this._settingsHandler = this._settings.connect(
-                'changed::allowed-controls', () => this._onAllowlistChanged(),
-            );
-            this._indicator = new CameraControlsIndicator();
-            Main.panel.addToStatusArea(this.uuid, this._indicator);
-            this._candidates = null;
-            this._monitor = null;
-            // Per-device map of what we flushed to the subdev on the previous
-            // idle. On the next live event we compare against fresh readbacks
-            // to detect controls whose value was silently rewritten by
-            // libcamera (e.g. AGC still enabled in the IPA tuning).
-            this._lastFlushedByDev = new Map();
-            this._run().catch(e => logError?.(e, 'CameraControls._run'));
-        } catch (e) {
-            logError?.(e, 'CameraControls.enable');
-        }
+        this._enabled = true;
+        this._settings = this.getSettings();
+        this._settingsHandler = this._settings.connect(
+            'changed::allowed-controls', () => this._onAllowlistChanged()
+        );
+        this._indicator = new CameraControlsIndicator();
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+        this._candidates = null;
+        this._monitor = null;
+        // Per-device map of what we flushed to the subdev on the previous
+        // idle. On the next live event we compare against fresh readbacks
+        // to detect controls whose value was silently rewritten by
+        // libcamera (e.g. AGC still enabled in the IPA tuning).
+        this._lastFlushedByDev = new Map();
+        this._run().catch(e => logError(e, 'CameraControls._run'));
     }
 
     _allowlist() {
-        return this._settings?.get_strv('allowed-controls') ?? [];
+        return this._settings.get_strv('allowed-controls');
     }
 
     _onAllowlistChanged() {
@@ -46,7 +42,7 @@ export default class CameraControlsExtension extends Extension {
         try {
             probeResult = await probe();
         } catch (e) {
-            logError?.(e, 'probe');
+            logError(e, 'probe');
             this._showError('probe-error', 'Prerequisite probe threw', e);
             return;
         }
@@ -62,7 +58,9 @@ export default class CameraControlsExtension extends Extension {
         try {
             await this._startMonitor();
         } catch (e) {
-            logError?.(e, '_startMonitor');
+            // disable() during startup rejects the pending start(); not an error.
+            if (!this._enabled) return;
+            logError(e, '_startMonitor');
             this._showError('monitor-start', 'Camera monitor helper failed to start', e);
         }
     }
@@ -82,23 +80,23 @@ export default class CameraControlsExtension extends Extension {
         if (!this._enabled) return;
         this._stopMonitor();
         this._candidates = null;
-        this._run().catch(e => logError?.(e, 'CameraControls._run (restart)'));
+        this._run().catch(e => logError(e, 'CameraControls._run (restart)'));
     }
 
     async _startMonitor() {
         if (this._monitor) return;
         const helperPath = this.dir.get_child('camera-monitor-helper.js').get_path();
         const monitor = new CameraMonitor(helperPath);
-        monitor.on('live', (snapshot) => this._onLive(snapshot).catch(e => logError?.(e, '_onLive')));
+        monitor.on('live', snapshot => this._onLive(snapshot).catch(e => logError(e, '_onLive')));
         monitor.on('idle', () => this._onIdle());
-        monitor.on('error', (err) => this._onMonitorError(err));
+        monitor.on('error', err => this._onMonitorError(err));
         this._monitor = monitor;
         await monitor.start();
     }
 
     _stopMonitor() {
         if (!this._monitor) return;
-        try { this._monitor.stop(); } catch (e) { logError?.(e); }
+        this._monitor.stop();
         this._monitor = null;
     }
 
@@ -108,12 +106,12 @@ export default class CameraControlsExtension extends Extension {
         if (!this._candidates) {
             try {
                 const raw = await enumerateCandidates(this._allowlist());
-                this._candidates = await Promise.all(raw.map(async (c) => {
+                this._candidates = await Promise.all(raw.map(async c => {
                     const info = await resolveCandidate(c.devPath).catch(() => ({}));
                     return {...c, ...info};
                 }));
             } catch (e) {
-                logError?.(e, 'enumerateCandidates');
+                logError(e, 'enumerateCandidates');
                 this._candidates = [];
             }
             if (!this._enabled) return;
@@ -130,7 +128,7 @@ export default class CameraControlsExtension extends Extension {
         try {
             freshControls = await listControls(matched.devPath, this._allowlist());
         } catch (e) {
-            logError?.(e, `listControls ${matched.devPath}`);
+            logError(e, `listControls ${matched.devPath}`);
             freshControls = matched.controls;
         }
         if (!this._enabled) return;
@@ -138,7 +136,7 @@ export default class CameraControlsExtension extends Extension {
         const autoManaged = this._detectAutoManaged(matched.devPath, freshControls);
 
         this._indicator.showControl({
-            description: snapshot?.description ?? 'Camera',
+            description: snapshot.description,
             devPath: matched.devPath,
             controls: freshControls,
             autoManaged,
@@ -152,9 +150,7 @@ export default class CameraControlsExtension extends Extension {
         for (const c of freshControls) {
             const expected = prev.get(c.name);
             if (expected === undefined) continue;
-            const range = c.max - c.min;
-            const tolerance = Math.max(1, Math.round(range * 0.01));
-            if (Math.abs(c.current - expected) > tolerance)
+            if (Math.abs(c.current - expected) > intTolerance(c.min, c.max))
                 out.add(c.name);
         }
         return out;
@@ -162,15 +158,16 @@ export default class CameraControlsExtension extends Extension {
 
     _onIdle() {
         if (!this._enabled) return;
-        this._flushPendingOnIdle().finally(() => {
-            if (this._enabled) this._indicator.hideAll();
-        });
+        this._flushPendingOnIdle()
+            .catch(e => logError(e, '_flushPendingOnIdle'))
+            .finally(() => {
+                if (this._enabled) this._indicator.hideAll();
+            });
     }
 
     async _flushPendingOnIdle() {
-        if (!this._indicator) return;
         const {devPath, controls} = this._indicator.getIntendedValues();
-        if (!devPath || !controls?.length) return;
+        if (!devPath || !controls.length) return;
         // With the camera closed, the sensor subdev accepts writes again;
         // anything the user set while streaming applies now and will be in
         // effect the next time a client opens the camera — unless libcamera's
@@ -186,8 +183,9 @@ export default class CameraControlsExtension extends Extension {
                 await setControl(devPath, c.name, c.value, {min: c.min, max: c.max});
                 flushed.set(c.name, c.value);
             } catch (e) {
-                logError?.(e, `flush setControl ${c.name}`);
+                logError(e, `flush setControl ${c.name}`);
             }
+            if (!this._enabled) return;
         }
         if (flushed.size > 0) this._lastFlushedByDev.set(devPath, flushed);
     }
@@ -201,12 +199,12 @@ export default class CameraControlsExtension extends Extension {
     _matchCandidate(snapshot) {
         if (!this._candidates?.length) return null;
 
-        if (snapshot?.api_v4l2_path) {
+        if (snapshot.api_v4l2_path) {
             const hit = this._candidates.find(c => c.devPath === snapshot.api_v4l2_path);
             if (hit) return hit;
         }
 
-        const dev = snapshot?.device;
+        const dev = snapshot.device;
         if (dev?.api_libcamera_path) {
             const hit = this._candidates.find(c => c.acpiPath === dev.api_libcamera_path);
             if (hit) return hit;
@@ -220,20 +218,14 @@ export default class CameraControlsExtension extends Extension {
     }
 
     disable() {
-        try {
-            this._enabled = false;
-            if (this._settings && this._settingsHandler) {
-                this._settings.disconnect(this._settingsHandler);
-            }
-            this._settings = null;
-            this._settingsHandler = 0;
-            this._stopMonitor();
-            this._indicator?.destroy();
-            this._indicator = null;
-            this._candidates = null;
-            this._lastFlushedByDev = null;
-        } catch (e) {
-            logError?.(e, 'CameraControls.disable');
-        }
+        this._enabled = false;
+        this._settings.disconnect(this._settingsHandler);
+        this._settingsHandler = 0;
+        this._settings = null;
+        this._stopMonitor();
+        this._indicator.destroy();
+        this._indicator = null;
+        this._candidates = null;
+        this._lastFlushedByDev = null;
     }
 }

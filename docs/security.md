@@ -23,13 +23,13 @@ Every integer passed to v4l2-ctl is clamped to the discovered `[min, max]` of th
 The only `/dev/*` paths the extension ever constructs are `/dev/v4l-subdev${N}` and `/dev/video${N}` with N being an integer in `0..MAX_DEVICE_INDEX` (64). User input never contributes to device paths.
 
 ### Sysfs traversal (`sysfs.js`)
-`acpiPathFromSysfsPath` walks *up* a sysfs path to find the nearest `firmware_node/path`. Two defensive guards: paths containing `..` are rejected, and the walker aborts the moment the working path leaves `/sys/`. File reads are through `GLib.file_get_contents`, which is byte-safe.
+`acpiPathFromSysfsPath` walks *up* a sysfs path to find the nearest `firmware_node/path`. Two defensive guards: paths containing `..` are rejected, and the walker aborts the moment the working path leaves `/sys/`. File reads go through async `Gio.File.load_contents_async`.
 
 ### Helper subprocess (`camera-monitor-helper.js`)
 The only input the helper accepts is SIGTERM/SIGINT. It does not read from stdin, does not open sockets, and emits only JSON lines on stdout. Every outbound line is built by `JSON.stringify`, so PipeWire property values (even adversarial ones) can't break line framing.
 
 ### Preferences-backed allowlist (`prefs.js`)
-When user preferences are wired up, the allowlist may include names typed by the user. Those still flow through `assertControlName`; names that fail the shape check are rejected at the preferences UI, and — as a belt-and-braces guard — `setControl`/`readControlValue` re-validate before spawning.
+The allowlist may include names typed by the user. Those still flow through `assertControlName`; names that fail the shape check are rejected at the preferences UI, and — as a belt-and-braces guard — `setControl`/`readControlValue` re-validate before spawning.
 
 ## What the extension does not do
 

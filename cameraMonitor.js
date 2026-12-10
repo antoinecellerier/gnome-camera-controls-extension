@@ -33,7 +33,7 @@ export class CameraMonitor {
 
     _emit(event, ...args) {
         for (const cb of this._listeners[event] ?? []) {
-            try { cb(...args); } catch (e) { logError?.(e, `CameraMonitor listener ${event}`); }
+            try { cb(...args); } catch (e) { logError(e, `CameraMonitor listener ${event}`); }
         }
     }
 
@@ -72,12 +72,13 @@ export class CameraMonitor {
         this._cancellable = new Gio.Cancellable();
         this._proc = new Gio.Subprocess({
             argv: ['gjs', '-m', this._helperPath],
-            flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+            // stderr is inherited so helper diagnostics reach the journal.
+            flags: Gio.SubprocessFlags.STDOUT_PIPE,
         });
         this._proc.init(null);
 
-        this._proc.wait_async(null, (_proc, res) => {
-            try { this._proc.wait_finish(res); } catch {}
+        this._proc.wait_async(null, (proc, res) => {
+            proc.wait_finish(res);
             if (this._stopped) return;
             this._stopped = true;
             this._finishReady(new Error('helper exited before ready'));
@@ -121,7 +122,7 @@ export class CameraMonitor {
         try {
             msg = JSON.parse(line);
         } catch (e) {
-            logError?.(e, `bad helper line: ${line}`);
+            logError(e, `bad helper line: ${line}`);
             return;
         }
 
@@ -141,7 +142,7 @@ export class CameraMonitor {
                 this._emit('error', new Error(msg.reason ?? 'helper fatal'));
                 break;
             default:
-                logError?.(new Error(`unknown helper event type: ${msg?.type}`));
+                logError(new Error(`unknown helper event type: ${msg?.type}`));
         }
     }
 
@@ -149,18 +150,11 @@ export class CameraMonitor {
         if (this._stopped) return;
         this._stopped = true;
         this._finishReady(new Error('stopped before ready'));
-        if (this._cancellable) {
-            try { this._cancellable.cancel(); } catch {}
-        }
-        if (this._proc) {
-            try { this._proc.send_signal(SIGTERM); } catch {}
-        }
+        this._cancellable?.cancel();
+        this._proc?.send_signal(SIGTERM);
+        this._cancellable = null;
         this._stdout = null;
         this._proc = null;
         this._liveSnapshot = null;
-    }
-
-    getLiveSnapshot() {
-        return this._liveSnapshot;
     }
 }

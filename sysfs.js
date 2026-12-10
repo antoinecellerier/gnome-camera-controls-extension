@@ -34,15 +34,11 @@ async function sysfsPathFor(devPath) {
 async function acpiPathFromSysfsPath(sysfsPath) {
     if (!sysfsPath || sysfsPath.includes('..')) return null;
     let p = '/sys' + (sysfsPath.startsWith('/') ? sysfsPath : `/${sysfsPath}`);
-    while (p && p !== '/sys' && p !== '/') {
-        if (!p.startsWith('/sys/')) return null; // defensive: never leave /sys
+    // Walk up towards /sys; the loop ends as soon as p is no longer below it.
+    while (p.startsWith('/sys/')) {
         const acpi = await readTextFile(`${p}/firmware_node/path`);
         if (acpi) return acpi;
-        const slash = p.lastIndexOf('/');
-        if (slash <= 0) break;
-        const parent = p.slice(0, slash);
-        if (parent === p) break;
-        p = parent;
+        p = p.slice(0, p.lastIndexOf('/'));
     }
     return null;
 }
