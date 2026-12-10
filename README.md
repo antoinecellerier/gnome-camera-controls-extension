@@ -26,6 +26,7 @@ sudo apt install v4l-utils pipewire wireplumber gir1.2-wp-0.5
 ## Install (for local development)
 
 ```
+glib-compile-schemas schemas/   # the compiled schema is not kept in git
 ln -s "$PWD" ~/.local/share/gnome-shell/extensions/camera-controls@cellerier.net
 # log out / log in to reload the shell (Wayland; GNOME 49+ is Wayland-only)
 # on a legacy X11 session (GNOME ≤ 48) you can instead use Alt-F2 → r

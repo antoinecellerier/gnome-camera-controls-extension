@@ -27,7 +27,6 @@ jobs:
             process.js
             sysfs.js
             v4l2.js
-            README.md
             LICENSE
       - uses: actions/upload-artifact@v7
         with:

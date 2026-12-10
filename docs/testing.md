@@ -3,6 +3,7 @@
 ## Install for local development
 
 ```
+glib-compile-schemas schemas/   # the compiled schema is not kept in git
 ln -s "$PWD" ~/.local/share/gnome-shell/extensions/camera-controls@cellerier.net
 # log out / log in on Wayland (Alt-F2 → r on X11)
 gnome-extensions enable camera-controls@cellerier.net

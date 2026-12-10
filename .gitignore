@@ -6,3 +6,4 @@
 *.zip
 node_modules/
 package-lock.json
+schemas/gschemas.compiled
