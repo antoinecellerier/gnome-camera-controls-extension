@@ -344,7 +344,7 @@ function makeControlItem(control, devPath, autoManaged, onChanged) {
 export const CameraControlsIndicator = GObject.registerClass(
     class CameraControlsIndicator extends PanelMenu.Button {
         _init() {
-            super._init(0.0, 'Camera Controls');
+            super._init(0.5, 'Camera Controls');
             this._icon = new St.Icon({
                 icon_name: 'camera-photo-symbolic',
                 style_class: 'system-status-icon',
