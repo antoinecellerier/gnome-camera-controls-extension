@@ -49,7 +49,6 @@ const CameraControlSliderItem = GObject.registerClass(
             });
 
             const row = new St.BoxLayout({
-                vertical: false,
                 x_expand: true,
                 style_class: 'ccx-row',
             });
@@ -207,7 +206,7 @@ const CameraControlBoolItem = GObject.registerClass(
             if (autoManaged)
                 this.label.add_style_class_name('ccx-locked-text');
             this._renderLabel();
-            this.connect('toggled', (_i, state) => this._onToggled(state));
+            this.connect('toggled', (_i, state) => this._onUserToggled(state));
         }
 
         _renderLabel() {
@@ -217,7 +216,9 @@ const CameraControlBoolItem = GObject.registerClass(
             });
         }
 
-        async _onToggled(state) {
+        // Not named _onToggled: PopupSwitchMenuItem has a private method of
+        // that name, which emits 'toggled'.
+        async _onUserToggled(state) {
             this._userValue = state ? 1 : 0;
             this._onChanged?.();
             if (this._autoManaged) return;
@@ -271,7 +272,7 @@ const CameraControlBoolItem = GObject.registerClass(
             const state = def === 1;
             if (this._userValue === (state ? 1 : 0)) return;
             this.setToggleState(state);
-            this._onToggled(state);
+            this._onUserToggled(state);
         }
 
         destroy() {
