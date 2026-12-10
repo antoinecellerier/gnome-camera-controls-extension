@@ -6,7 +6,7 @@ On `enable()`, before wiring anything up, `prereqs.js` runs a fast probe. If any
 
 | id             | check                                                                 | fix (Debian)                                      | blocking |
 |----------------|-----------------------------------------------------------------------|---------------------------------------------------|----------|
-| `wp-typelib`   | `await import('gi://Wp?version=0.5')` succeeds                        | `sudo apt install gir1.2-wp-0.5`                  | yes      |
+| `wp-typelib`   | `gjs -m camera-monitor-helper.js --check` exits 0 (skipped if `gjs` is missing) | `sudo apt install gir1.2-wp-0.5`                  | yes      |
 | `bin-v4l2-ctl` | `GLib.find_program_in_path('v4l2-ctl')` non-null                       | `sudo apt install v4l-utils`                      | yes      |
 | `bin-gjs`      | `GLib.find_program_in_path('gjs')` non-null                            | `sudo apt install gjs`                            | yes      |
 | `bin-udevadm`  | `GLib.find_program_in_path('udevadm')` non-null                        | `sudo apt install udev`                           | soft     |
@@ -25,12 +25,12 @@ The PipeWire-reachable check is **not** done in this probe — it would need to 
 - Popup menu lists each failing prereq on its own line:
   - `<Label>`  — short human name
   - `<Explanation>` — one sentence
-  - `<Fix command>` — monospace styled (class `camera-controls-error-fix`) so it reads as copyable
+  - `<Fix command>` — monospace styled (class `ccx-fix`)
 - **Retry** menu item at the bottom re-runs the probe. On success, the indicator transitions into the normal hidden state without a disable/enable cycle.
 
 ## Simulating each failure for testing
 
-- `wp-typelib`: launch shell with `GI_TYPELIB_PATH=/tmp gnome-shell --replace` (skip system path), or `sudo apt purge gir1.2-wp-0.5` briefly.
+- `wp-typelib`: `sudo apt purge gir1.2-wp-0.5` briefly.
 - `v4l2-ctl`: `sudo mv /usr/bin/v4l2-ctl /usr/bin/v4l2-ctl.bak`. Restore after.
 - `pipewire`: `systemctl --user stop pipewire pipewire.socket wireplumber`. Restart after.
 - `udevadm`: rename the binary (same pattern as v4l2-ctl).

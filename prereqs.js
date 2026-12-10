@@ -2,15 +2,13 @@
 
 import GLib from 'gi://GLib';
 
-// The ESM module map caches rejected imports for the life of the process, so
-// a straight `await import('gi://Wp?version=0.5')` that failed before the
-// user installed the typelib would keep failing on Retry. Busting the cache
-// with a per-probe nonce forces a fresh typelib lookup each call.
-let _wpProbeNonce = 0;
+import {spawn} from './process.js';
 
-async function checkWpTypelib() {
+// The typelib is checked by running the helper with --check in a child gjs,
+// so libwireplumber is never loaded into gnome-shell itself.
+async function checkWpTypelib(helperPath) {
     try {
-        await import(`gi://Wp?version=0.5&probe=${_wpProbeNonce++}`);
+        await spawn(['gjs', '-m', helperPath, '--check']);
         return null;
     } catch {
         return {
@@ -28,11 +26,19 @@ function checkProgram({name, label, explanation, fixCommand, blocking = true}) {
     return {id: `bin-${name}`, label, explanation, fixCommand, blocking};
 }
 
-export async function probe() {
+export async function probe(helperPath) {
     const failures = [];
     const push = f => { if (f) failures.push(f); };
 
-    push(await checkWpTypelib());
+    const gjsFailure = checkProgram({
+        name: 'gjs',
+        label: 'gjs not on PATH',
+        explanation: 'Required to run the camera monitor helper as a subprocess.',
+        fixCommand: 'install gjs',
+    });
+    push(gjsFailure);
+    if (!gjsFailure)
+        push(await checkWpTypelib(helperPath));
     push(checkProgram({
         name: 'v4l2-ctl',
         label: 'v4l2-ctl not on PATH',
@@ -45,12 +51,6 @@ export async function probe() {
         explanation: 'Needed to map the active libcamera node to its v4l2 control device.',
         fixCommand: 'install udev',
         blocking: false,
-    }));
-    push(checkProgram({
-        name: 'gjs',
-        label: 'gjs not on PATH',
-        explanation: 'Required to run the camera monitor helper as a subprocess.',
-        fixCommand: 'install gjs',
     }));
 
     return {

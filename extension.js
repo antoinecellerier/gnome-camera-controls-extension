@@ -40,7 +40,7 @@ export default class CameraControlsExtension extends Extension {
     async _run() {
         let probeResult;
         try {
-            probeResult = await probe();
+            probeResult = await probe(this._helperPath());
         } catch (e) {
             logError(e, 'probe');
             this._showError('probe-error', 'Prerequisite probe threw', e);
@@ -83,10 +83,13 @@ export default class CameraControlsExtension extends Extension {
         this._run().catch(e => logError(e, 'CameraControls._run (restart)'));
     }
 
+    _helperPath() {
+        return this.dir.get_child('camera-monitor-helper.js').get_path();
+    }
+
     async _startMonitor() {
         if (this._monitor) return;
-        const helperPath = this.dir.get_child('camera-monitor-helper.js').get_path();
-        const monitor = new CameraMonitor(helperPath);
+        const monitor = new CameraMonitor(this._helperPath());
         monitor.on('live', snapshot => this._onLive(snapshot).catch(e => logError(e, '_onLive')));
         monitor.on('idle', () => this._onIdle());
         monitor.on('error', err => this._onMonitorError(err));

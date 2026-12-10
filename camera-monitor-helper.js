@@ -16,10 +16,17 @@
 //   {"type":"fatal", reason}               // unrecoverable — process will exit shortly
 //
 // Reads nothing from stdin. On SIGTERM/SIGINT the main loop quits cleanly.
+//
+// With --check it exits right after its imports resolved: the prerequisite
+// probe uses the exit status to tell whether the Wp typelib is installed.
 
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Wp from 'gi://Wp?version=0.5';
+import {exit, programArgs} from 'system';
+
+if (programArgs.includes('--check'))
+    exit(0);
 
 // Wp.Core has its own connect() method (wp_core_connect), which shadows
 // GObject.Object.connect() on instances. Signal connections on the core have
