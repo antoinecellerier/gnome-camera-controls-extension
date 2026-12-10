@@ -1,32 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// ESLint flat config. Lints the GJS sources that run inside gnome-shell
-// (extension.js, indicator.js, ...) and inside the prefs process (prefs.js),
-// plus the out-of-process WirePlumber helper (camera-monitor-helper.js).
-//
-// Globals cover the GJS runtime surface: `print`/`printerr` from the module
-// scope, `log`/`logError` injected by gnome-shell, the web-platform `Text*`
-// codecs and timer APIs that GJS exposes, and `imports`/`global` for the
-// legacy surface that some reviewers still expect to be recognized.
+// ESLint flat config for the GJS sources: the modules that run inside
+// gnome-shell, prefs.js, and the standalone WirePlumber helper. The style
+// rules follow the conventions of GNOME Shell's own lint configuration.
 
 import js from '@eslint/js';
 import globals from 'globals';
 
 const gjsGlobals = {
     ...globals.es2022,
-    print: 'readonly',
-    printerr: 'readonly',
-    log: 'readonly',
+    console: 'readonly',
     logError: 'readonly',
-    imports: 'readonly',
-    global: 'readonly',
     TextDecoder: 'readonly',
     TextEncoder: 'readonly',
-    setTimeout: 'readonly',
-    clearTimeout: 'readonly',
-    setInterval: 'readonly',
-    clearInterval: 'readonly',
-    globalThis: 'readonly',
 };
 
 export default [
@@ -48,6 +34,28 @@ export default [
             }],
             'no-empty': ['error', {allowEmptyCatch: true}],
             'no-undef': 'error',
+            'eqeqeq': 'error',
+            'no-var': 'error',
+            'prefer-const': 'error',
+            'indent': ['error', 4, {SwitchCase: 1}],
+            'quotes': ['error', 'single', {avoidEscape: true}],
+            'semi': ['error', 'always'],
+            'comma-dangle': ['error', {
+                arrays: 'always-multiline',
+                objects: 'always-multiline',
+                imports: 'always-multiline',
+                functions: 'never',
+            }],
+            'arrow-parens': ['error', 'as-needed'],
+            'object-curly-spacing': ['error', 'never'],
+            'no-trailing-spaces': 'error',
+            'eol-last': 'error',
+        },
+    },
+    {
+        files: ['camera-monitor-helper.js'],
+        languageOptions: {
+            globals: {print: 'readonly', printerr: 'readonly'},
         },
     },
 ];
